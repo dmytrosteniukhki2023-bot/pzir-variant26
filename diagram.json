@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "author": "Variant 26 v2",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    {
+      "type": "wokwi-ds18b20",
+      "id": "temp1",
+      "top": -110,
+      "left": 210,
+      "attrs": { "temperature": "65" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_pullup",
+      "top": -30,
+      "left": 140,
+      "attrs": { "value": "4700" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "flow_btn",
+      "top": 80,
+      "left": 230,
+      "attrs": { "color": "green", "label": "Flow pulse (GPIO18)" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "alarm_led",
+      "top": 200,
+      "left": 230,
+      "attrs": { "color": "red", "label": "Alarm (GPIO2)" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_led",
+      "top": 220,
+      "left": 150,
+      "attrs": { "value": "220" }
+    }
+  ],
+  "connections": [
+    [ "esp:3V3", "r_pullup:1", "red", [] ],
+    [ "r_pullup:2", "temp1:DQ", "green", [] ],
+    [ "esp:GPIO4", "temp1:DQ", "green", [] ],
+    [ "temp1:VCC", "esp:3V3", "red", [] ],
+    [ "temp1:GND", "esp:GND.1", "black", [] ],
+    [ "esp:GPIO18", "flow_btn:1.l", "blue", [] ],
+    [ "flow_btn:2.l", "esp:GND.1", "black", [] ],
+    [ "esp:GPIO2", "r_led:1", "orange", [] ],
+    [ "r_led:2", "alarm_led:A", "orange", [] ],
+    [ "alarm_led:C", "esp:GND.2", "black", [] ]
+  ],
+  "serialMonitor": { "display": "terminal", "newline": "lf" }
+}
