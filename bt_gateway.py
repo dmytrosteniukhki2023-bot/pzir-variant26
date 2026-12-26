@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
-import sys
+from pathlib import Path
 import time
 from typing import Any, Optional
 import uuid
@@ -17,6 +17,52 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def load_env_file(path: Optional[str] = None) -> None:
+    if path is None:
+        path = str(Path(__file__).resolve().with_name(".env"))
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                os.environ.setdefault(k, v)
+
+
+def open_serial_connection(port: str, baudrate: int, timeout: float):
+    """Open a physical serial port or a pySerial URL such as RFC2217."""
+    if "://" in port:
+        return serial.serial_for_url(port, baudrate=baudrate, timeout=timeout)
+    return serial.Serial(port, baudrate=baudrate, timeout=timeout)
+
+
+def normalized_observed_at(value: Any, source: str) -> str:
+    """Use gateway UTC for simulated frames and repair missing/stale device clocks."""
+    now = datetime.now(timezone.utc)
+    if source == "simulated" or not value:
+        return now.isoformat().replace("+00:00", "Z")
+
+    try:
+        normalized = str(value).strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        observed = datetime.fromisoformat(normalized)
+        if observed.tzinfo is None:
+            return now.isoformat().replace("+00:00", "Z")
+        observed = observed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return now.isoformat().replace("+00:00", "Z")
+
+    if observed > now + timedelta(seconds=10) or now - observed > timedelta(hours=24):
+        return now.isoformat().replace("+00:00", "Z")
+    return observed.isoformat().replace("+00:00", "Z")
+
+
 class AdafruitIOClient:
     """Клієнт для публікації телеметрії та стану в Adafruit IO Feeds (HTTP API)."""
 
@@ -24,10 +70,16 @@ class AdafruitIOClient:
         self,
         username: Optional[str],
         active_key: Optional[str],
+        feed_temp: str = "temperature",
+        feed_flow: str = "flow-rate",
+        feed_alarm: str = "alarm",
         timeout_s: float = 5.0,
     ) -> None:
         self.username = (username or "").strip()
         self.active_key = (active_key or "").strip()
+        self.feed_temp = (feed_temp or "temperature").strip()
+        self.feed_flow = (feed_flow or "flow-rate").strip()
+        self.feed_alarm = (feed_alarm or "alarm").strip()
         self.timeout_s = timeout_s
         self.enabled = bool(self.username and self.active_key)
 
@@ -55,9 +107,9 @@ class AdafruitIOClient:
     def publish_telemetry(self, temp_c: float, flow_lmin: float, alarm_active: bool) -> None:
         if not self.enabled:
             return
-        self.send_value("cooling-temp-c", round(temp_c, 2))
-        self.send_value("cooling-flow-lmin", round(flow_lmin, 2))
-        self.send_value("cooling-alarm", 1 if alarm_active else 0)
+        self.send_value(self.feed_temp, round(temp_c, 2))
+        self.send_value(self.feed_flow, round(flow_lmin, 2))
+        self.send_value(self.feed_alarm, 1 if alarm_active else 0)
 
 
 class SerialGateway:
@@ -87,13 +139,10 @@ class SerialGateway:
         if source not in ("simulated", "modeled_adc", "sensor"):
             source = self.default_source
 
-        observed_at = raw_obj.get("observed_at")
-        if not observed_at:
-            observed_at = utc_now_iso()
+        observed_at = normalized_observed_at(raw_obj.get("observed_at"), source)
 
         event_id = str(raw_obj.get("event_id") or f"evt-{uuid.uuid4().hex[:12]}")
 
-        # Підтримка як вкладеного об'єкта metrics, так і пласких полів з прошивки
         if isinstance(raw_obj.get("metrics"), dict):
             temp_block = raw_obj["metrics"].get("temperature_c", {})
             flow_block = raw_obj["metrics"].get("flow_lmin", {})
@@ -136,12 +185,18 @@ class SerialGateway:
         cmd_id = cmd["command_id"]
         action = cmd["action"]
 
-        cmd_line = json.dumps({"command_id": cmd_id, "action": action}, separators=(",", ":")) + "\n"
+        command_message = {
+            "type": "command",
+            "schema_version": 1,
+            "command_id": cmd_id,
+            "device_id": self.device_id,
+            "action": action,
+        }
+        cmd_line = json.dumps(command_message, separators=(",", ":")) + "\n"
         ser.write(cmd_line.encode("utf-8"))
         ser.flush()
         print(f"[CMD -> SERIAL] {cmd_line.strip()}", flush=True)
 
-        # Читаємо відповіді пристрою протягом кількох секунд у пошуках ACK
         deadline = time.monotonic() + 4.0
         while time.monotonic() < deadline:
             if ser.in_waiting > 0:
@@ -157,6 +212,7 @@ class SerialGateway:
                 if msg.get("type") == "ack" and msg.get("command_id") == cmd_id:
                     status = "applied" if msg.get("status") == "applied" else "failed"
                     return {
+                        "type": "ack",
                         "schema_version": 1,
                         "command_id": cmd_id,
                         "device_id": self.device_id,
@@ -194,8 +250,9 @@ class SerialGateway:
                 ack_payload = self.send_command_to_device(ser, latest_cmd)
                 if ack_payload:
                     self.post_ack(ack_payload)
-                    alarm_flag = 1 if latest_cmd.get("action") == "alarm_on" else 0
-                    self.aio.send_value("cooling-alarm", alarm_flag)
+                    if ack_payload.get("status") == "applied":
+                        alarm_flag = 1 if latest_cmd.get("action") == "alarm_on" else 0
+                        self.aio.send_value(self.aio.feed_alarm, alarm_flag)
         except requests.RequestException:
             pass
 
@@ -213,9 +270,9 @@ class SerialGateway:
         if not isinstance(raw_obj, dict):
             return
 
-        # Якщо пристрій надіслав готовий ACK напряму
         if raw_obj.get("type") == "ack" and raw_obj.get("command_id"):
             ack_payload = {
+                "type": "ack",
                 "schema_version": 1,
                 "command_id": str(raw_obj["command_id"]),
                 "device_id": str(raw_obj.get("device_id") or self.device_id),
@@ -249,20 +306,22 @@ class SerialGateway:
             ack_payload = self.send_command_to_device(ser, cmd)
             if ack_payload:
                 self.post_ack(ack_payload)
-                new_alarm_val = 1 if cmd.get("action") == "alarm_on" else 0
-                self.aio.send_value("cooling-alarm", new_alarm_val)
+                if ack_payload.get("status") == "applied":
+                    new_alarm_val = 1 if cmd.get("action") == "alarm_on" else 0
+                    self.aio.send_value(self.aio.feed_alarm, new_alarm_val)
 
     def run(self) -> None:
         print(
             f"[GATEWAY START] port={self.port} baud={self.baudrate} "
-            f"server={self.server_url} aio_enabled={self.aio.enabled}",
+            f"server={self.server_url} aio_enabled={self.aio.enabled} "
+            f"feeds=({self.aio.feed_temp},{self.aio.feed_flow},{self.aio.feed_alarm})",
             flush=True,
         )
         last_poll = 0.0
 
         while True:
             try:
-                with serial.Serial(self.port, baudrate=self.baudrate, timeout=0.5) as ser:
+                with open_serial_connection(self.port, baudrate=self.baudrate, timeout=0.5) as ser:
                     print(f"[SERIAL OPENED] {self.port}", flush=True)
                     while True:
                         if ser.in_waiting > 0:
@@ -285,13 +344,27 @@ class SerialGateway:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Bluetooth / Serial IoT Gateway (Variant 26)")
-    parser.add_argument("--port", required=True, help="COM port (Windows, e.g. COM5) or /dev/rfcomm0 / /dev/ttyUSB0")
-    parser.add_argument("--baud", type=int, default=115200, help="Serial baudrate (default: 115200)")
-    parser.add_argument("--server", default="http://127.0.0.1:8000", help="Backend server URL")
-    parser.add_argument("--device-id", default="cool-26", help="Target device identifier")
+    transport_mode = os.environ.get("TRANSPORT_MODE", "bt_spp").strip().lower()
+    if transport_mode == "wokwi":
+        default_port = os.environ.get("WOKWI_PORT", "rfc2217://127.0.0.1:4000")
+    else:
+        default_port = os.environ.get("BT_PORT") or os.environ.get("SERIAL_PORT") or "COM5"
+    parser.add_argument(
+        "--port",
+        default=default_port,
+        help="COM port or pySerial URL (Wokwi RFC2217: rfc2217://127.0.0.1:4000)",
+    )
+    parser.add_argument(
+        "--baud",
+        type=int,
+        default=int(os.environ.get("BAUD_RATE") or os.environ.get("SERIAL_BAUD") or "115200"),
+        help="Serial baudrate (default: 115200)",
+    )
+    parser.add_argument("--server", default=os.environ.get("SERVER_URL", "http://127.0.0.1:8000"), help="Backend server URL")
+    parser.add_argument("--device-id", default=os.environ.get("DEVICE_ID", "cool-26"), help="Target device identifier")
     parser.add_argument(
         "--source",
-        default="sensor",
+        default=os.environ.get("DEFAULT_SOURCE", "sensor"),
         choices=["simulated", "modeled_adc", "sensor"],
         help="Default data source tag if not explicitly provided by device",
     )
@@ -299,10 +372,21 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    load_env_file()
     args = parse_args()
-    aio_user = os.environ.get("ADAFRUIT_IO_USERNAME")
-    aio_key = os.environ.get("ADAFRUIT_IO_ACTIVE_KEY")
-    aio_client = AdafruitIOClient(username=aio_user, active_key=aio_key)
+
+    aio_user = os.environ.get("AIO_USERNAME") or os.environ.get("ADAFRUIT_IO_USERNAME")
+    aio_key = os.environ.get("AIO_KEY") or os.environ.get("ADAFRUIT_IO_ACTIVE_KEY")
+    aio_enabled_raw = os.environ.get("AIO_ENABLED", "true").strip().lower()
+    aio_enabled = aio_enabled_raw in ("1", "true", "yes", "on")
+
+    aio_client = AdafruitIOClient(
+        username=aio_user if aio_enabled else None,
+        active_key=aio_key if aio_enabled else None,
+        feed_temp=os.environ.get("AIO_FEED_TEMP", "temperature"),
+        feed_flow=os.environ.get("AIO_FEED_FLOW", "flow-rate"),
+        feed_alarm=os.environ.get("AIO_FEED_ALARM", "alarm"),
+    )
 
     gateway = SerialGateway(
         port=args.port,

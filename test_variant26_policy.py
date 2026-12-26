@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import json
 from fastapi.testclient import TestClient
 import pytest
 
+import bt_gateway
 import server_app
 
 
@@ -134,6 +136,7 @@ def test_t3_alarm_after_10s_and_ack_applied(client: TestClient, monkeypatch):
             },
         )
         assert ack_resp.status_code == 200
+        assert ack_resp.json()["type"] == "ack"
         assert ack_resp.json()["command_status"] == "applied"
 
         latest = client.get("/api/devices/cool-26/latest").json()
@@ -295,3 +298,190 @@ def test_t9_events_limit_validation_and_unknown_device(client: TestClient):
     empty_dev = client.get("/api/devices/cool-empty/latest")
     assert empty_dev.status_code == 200
     assert empty_dev.json()["latest_event"] is None
+
+
+def test_t10_rejected_alarm_on_returns_to_pre_alarm_and_retries(client: TestClient, monkeypatch):
+    """A rejected alarm_on ACK clears pending state so a persistent hazard can retry."""
+    t0 = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+    current_time = [t0 + timedelta(seconds=20)]
+    monkeypatch.setattr(server_app, "utc_now", lambda: current_time[0])
+
+    client.post(
+        "/api/telemetry",
+        json=make_event(event_id="evt-reject-on-0", observed_at=iso_utc(t0), temp_c=66.0, flow_lmin=0.0),
+    )
+    alarm = client.post(
+        "/api/telemetry",
+        json=make_event(
+            event_id="evt-reject-on-10",
+            observed_at=iso_utc(t0 + timedelta(seconds=10)),
+            temp_c=66.0,
+            flow_lmin=0.0,
+        ),
+    ).json()["command"]
+    ack = client.post(
+        "/api/ack",
+        json={
+            "type": "ack",
+            "command_id": alarm["command_id"],
+            "device_id": "cool-26",
+            "status": "failed",
+            "ack_at": iso_utc(t0 + timedelta(seconds=11)),
+        },
+    )
+    assert ack.status_code == 200
+    assert ack.json()["command_status"] == "rejected"
+    assert client.get("/api/devices/cool-26/latest").json()["system_state"]["state"] == "PRE_ALARM"
+
+    retry = client.post(
+        "/api/telemetry",
+        json=make_event(
+            event_id="evt-reject-on-12",
+            observed_at=iso_utc(t0 + timedelta(seconds=12)),
+            temp_c=66.0,
+            flow_lmin=0.0,
+        ),
+    )
+    assert retry.status_code == 200
+    assert retry.json()["command"]["action"] == "alarm_on"
+
+
+def test_t11_rejected_alarm_off_keeps_alarm_active_for_retry(client: TestClient, monkeypatch):
+    """A rejected alarm_off ACK keeps the alarm state active and allows another off command."""
+    t0 = datetime(2026, 12, 1, 0, 1, 0, tzinfo=timezone.utc)
+    current_time = [t0 + timedelta(seconds=30)]
+    monkeypatch.setattr(server_app, "utc_now", lambda: current_time[0])
+
+    client.post(
+        "/api/telemetry",
+        json=make_event(event_id="evt-reject-off-0", observed_at=iso_utc(t0), temp_c=66.0, flow_lmin=0.0),
+    )
+    alarm = client.post(
+        "/api/telemetry",
+        json=make_event(
+            event_id="evt-reject-off-10",
+            observed_at=iso_utc(t0 + timedelta(seconds=10)),
+            temp_c=66.0,
+            flow_lmin=0.0,
+        ),
+    ).json()["command"]
+    client.post(
+        "/api/ack",
+        json={
+            "command_id": alarm["command_id"],
+            "device_id": "cool-26",
+            "status": "applied",
+            "ack_at": iso_utc(t0 + timedelta(seconds=11)),
+        },
+    )
+
+    current_time[0] = t0 + timedelta(seconds=40)
+    recovery = client.post(
+        "/api/telemetry",
+        json=make_event(
+            event_id="evt-reject-off-20",
+            observed_at=iso_utc(t0 + timedelta(seconds=20)),
+            temp_c=50.0,
+            flow_lmin=5.0,
+        ),
+    ).json()["command"]
+    assert recovery["action"] == "alarm_off"
+
+    rejected = client.post(
+        "/api/ack",
+        json={
+            "command_id": recovery["command_id"],
+            "device_id": "cool-26",
+            "status": "rejected",
+            "ack_at": iso_utc(t0 + timedelta(seconds=21)),
+        },
+    )
+    assert rejected.status_code == 200
+    latest = client.get("/api/devices/cool-26/latest").json()
+    assert latest["system_state"]["state"] == "ALARM_ACTIVE"
+    assert latest["system_state"]["alarm_active"] == 1
+
+    retry = client.post(
+        "/api/telemetry",
+        json=make_event(
+            event_id="evt-reject-off-22",
+            observed_at=iso_utc(t0 + timedelta(seconds=22)),
+            temp_c=50.0,
+            flow_lmin=5.0,
+        ),
+    )
+    assert retry.status_code == 200
+    assert retry.json()["command"]["action"] == "alarm_off"
+
+
+def test_gateway_replaces_stale_simulated_timestamp():
+    """Simulated telemetry receives a current gateway UTC timestamp."""
+    gateway = bt_gateway.SerialGateway(
+        port="rfc2217://127.0.0.1:4000",
+        baudrate=115200,
+        server_url="http://127.0.0.1:8000",
+        device_id="cool-26",
+        default_source="simulated",
+        aio_client=bt_gateway.AdafruitIOClient(None, None),
+    )
+    payload = gateway.normalize_telemetry(
+        {
+            "source": "simulated",
+            "observed_at": "2026-12-18T00:00:00Z",
+            "metrics": {
+                "temperature_c": {"value": 65.0, "unit": "C"},
+                "flow_lmin": {"value": 0.0, "unit": "L/min"},
+            },
+        }
+    )
+    observed = datetime.fromisoformat(payload["observed_at"].replace("Z", "+00:00"))
+    assert abs((datetime.now(timezone.utc) - observed).total_seconds()) < 10
+
+
+def test_gateway_uses_json_command_and_ack_envelopes():
+    """Both alarm actions use the same typed JSON command/ACK contract."""
+
+    class FakeSerial:
+        def __init__(self):
+            self.response = b""
+            self.written = b""
+
+        @property
+        def in_waiting(self):
+            return len(self.response)
+
+        def write(self, payload: bytes):
+            self.written = payload
+            command = json.loads(payload)
+            self.response = json.dumps(
+                {"type": "ack", "command_id": command["command_id"], "status": "applied"}
+            ).encode("utf-8") + b"\n"
+
+        def flush(self):
+            return None
+
+        def readline(self):
+            payload, self.response = self.response, b""
+            return payload
+
+    gateway = bt_gateway.SerialGateway(
+        port="rfc2217://127.0.0.1:4000",
+        baudrate=115200,
+        server_url="http://127.0.0.1:8000",
+        device_id="cool-26",
+        default_source="simulated",
+        aio_client=bt_gateway.AdafruitIOClient(None, None),
+    )
+    for action in ("alarm_on", "alarm_off"):
+        wire = FakeSerial()
+        ack = gateway.send_command_to_device(wire, {"command_id": f"cmd-{action}", "action": action})
+        command = json.loads(wire.written)
+        assert command == {
+            "type": "command",
+            "schema_version": 1,
+            "command_id": f"cmd-{action}",
+            "device_id": "cool-26",
+            "action": action,
+        }
+        assert ack["type"] == "ack"
+        assert ack["status"] == "applied"

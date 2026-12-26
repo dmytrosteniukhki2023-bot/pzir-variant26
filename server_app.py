@@ -1,21 +1,32 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import json
+import os
+from pathlib import Path
 import sqlite3
 from typing import Literal, Optional
 import uuid
 
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
+from dotenv import load_dotenv
 
-DB_PATH = "cooling_variant26.db"
-TEMP_HIGH_THRESHOLD = 60.0
-TEMP_CLEAR_THRESHOLD = 55.0
-FLOW_ABSENT_THRESHOLD = 0.1
-HOLD_SECONDS = 10
-ACK_TIMEOUT_SECONDS = 10
+PROJECT_DIR = Path(__file__).resolve().parent
+load_dotenv(PROJECT_DIR / ".env", override=False)
+
+_configured_db_path = Path(os.environ.get("SQLITE_PATH", "cooling_variant26.db")).expanduser()
+if not _configured_db_path.is_absolute():
+    _configured_db_path = PROJECT_DIR / _configured_db_path
+DB_PATH = str(_configured_db_path)
+
+TEMP_HIGH_THRESHOLD = float(os.environ.get("TEMP_THRESHOLD_C", "60.0"))
+TEMP_CLEAR_THRESHOLD = float(os.environ.get("HYSTERESIS_TEMP_C", "55.0"))
+FLOW_ABSENT_THRESHOLD = float(os.environ.get("FLOW_MAX_LPM", "0.1"))
+HOLD_SECONDS = int(os.environ.get("HAZARD_HOLD_SECONDS", "10"))
+ACK_TIMEOUT_SECONDS = int(os.environ.get("ACK_TIMEOUT_SECONDS", "10"))
 
 
 class SourceType(str, Enum):
@@ -44,6 +55,7 @@ class TelemetryEvent(BaseModel):
 
 
 class AckPayload(BaseModel):
+    type: Literal["ack"] = "ack"
     schema_version: int = Field(default=1, ge=1)
     command_id: str = Field(..., min_length=1, max_length=128)
     device_id: str = Field(..., min_length=1, max_length=64)
@@ -152,6 +164,7 @@ def get_or_create_state(conn: sqlite3.Connection, device_id: str, now_iso: str) 
 
 def create_command(conn: sqlite3.Connection, device_id: str, action: str, now_dt: datetime) -> dict:
     cmd = {
+        "type": "command",
         "schema_version": 1,
         "command_id": f"cmd-{uuid.uuid4().hex[:12]}",
         "device_id": device_id,
@@ -198,12 +211,13 @@ def validate_telemetry(ev: TelemetryEvent, now_dt: datetime) -> tuple[float, flo
     return temp_c, flow_lmin
 
 
-app = FastAPI(title="PZIR Course Project - Variant 26 Server")
-
-
-@app.on_event("startup")
-def on_startup() -> None:
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     init_db()
+    yield
+
+
+app = FastAPI(title="PZIR Course Project - Variant 26 Server", lifespan=lifespan)
 
 
 @app.post("/api/telemetry")
@@ -309,7 +323,13 @@ def ingest_telemetry(ev: TelemetryEvent) -> dict:
 def ingest_ack(ack: AckPayload) -> dict:
     now_dt = utc_now()
     now_iso = to_iso(now_dt)
-    ack_iso = to_iso(parse_iso_utc(ack.ack_at)) if ack.ack_at else now_iso
+    try:
+        ack_dt = parse_iso_utc(ack.ack_at) if ack.ack_at else now_dt
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid ACK timestamp: {exc}") from exc
+    if ack_dt > now_dt + timedelta(seconds=10) or now_dt - ack_dt > timedelta(hours=24):
+        raise HTTPException(status_code=400, detail="ACK timestamp is outside the accepted time window")
+    ack_iso = to_iso(ack_dt)
 
     with get_conn() as conn:
         expire_overdue_commands(conn, now_dt)
@@ -322,7 +342,7 @@ def ingest_ack(ack: AckPayload) -> dict:
         if cmd_row["device_id"] != ack.device_id:
             raise HTTPException(status_code=400, detail="device_id mismatch")
 
-        if cmd_row["status"] in ("applied", "unknown"):
+        if cmd_row["status"] in ("applied", "rejected", "unknown"):
             return {
                 "status": "already_finalized",
                 "command_id": ack.command_id,
@@ -345,10 +365,21 @@ def ingest_ack(ack: AckPayload) -> dict:
                 "UPDATE device_state SET state = 'NORMAL', alarm_active = 0, condition_since = NULL, updated_at = ? WHERE device_id = ?",
                 (now_iso, ack.device_id),
             )
+        elif final_status == "rejected" and cmd_row["action"] == "alarm_on":
+            conn.execute(
+                "UPDATE device_state SET state = 'PRE_ALARM', alarm_active = 0, updated_at = ? WHERE device_id = ?",
+                (now_iso, ack.device_id),
+            )
+        elif final_status == "rejected" and cmd_row["action"] == "alarm_off":
+            conn.execute(
+                "UPDATE device_state SET state = 'ALARM_ACTIVE', alarm_active = 1, updated_at = ? WHERE device_id = ?",
+                (now_iso, ack.device_id),
+            )
 
         conn.commit()
 
     return {
+        "type": "ack",
         "status": "ok",
         "command_id": ack.command_id,
         "command_status": final_status,

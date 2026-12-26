@@ -41,14 +41,14 @@
     }
   ],
   "connections": [
-    [ "esp:3V3", "r_pullup:1", "red", [] ],
+    [ "temp1:VCC", "esp:3V3", "red", [ "v-50", "h-180" ] ],
+    [ "temp1:VCC", "r_pullup:1", "red", [ "h-160" ] ],
     [ "r_pullup:2", "temp1:DQ", "green", [] ],
-    [ "esp:GPIO4", "temp1:DQ", "green", [] ],
-    [ "temp1:VCC", "esp:3V3", "red", [] ],
-    [ "temp1:GND", "esp:GND.1", "black", [] ],
-    [ "esp:GPIO18", "flow_btn:1.l", "blue", [] ],
+    [ "esp:D4", "r_pullup:2", "green", [] ],
+    [ "temp1:GND", "esp:GND.1", "black", [ "v100", "h-100" ] ],
+    [ "esp:D18", "flow_btn:1.l", "blue", [] ],
     [ "flow_btn:2.l", "esp:GND.1", "black", [] ],
-    [ "esp:GPIO2", "r_led:1", "orange", [] ],
+    [ "esp:D2", "r_led:1", "orange", [] ],
     [ "r_led:2", "alarm_led:A", "orange", [] ],
     [ "alarm_led:C", "esp:GND.2", "black", [] ]
   ],
